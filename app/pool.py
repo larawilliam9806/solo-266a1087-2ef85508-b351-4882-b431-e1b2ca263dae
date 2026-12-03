@@ -87,6 +87,25 @@ class BufferPool:
             "faults": self._faults.snapshot(),
         }
 
+    def clear_cache(self) -> None:
+        """Drop every cached entry without writing anything to disk.
+
+        Used when a temporary workspace is torn down: all of its on-disk
+        files are deleted afterwards anyway, so dirty cached revisions must
+        not trigger flushes. Only call this once no other operation on this
+        pool can be in flight.
+        """
+        with self._registry_lock:
+            self._pages.clear()
+
+    def stats_minimal(self) -> dict:
+        """Lightweight cache bookkeeping without the per-page dirty scan."""
+        with self._registry_lock:
+            return {
+                "cached_pages": len(self._pages),
+                "cached_page_ids": list(self._pages.keys()),
+            }
+
     # ------------------------------------------------------------ primitives
     def _touch_locked(self, page_id: str) -> None:
         """Move a page to the MRU end of the insertion-ordered dict."""

@@ -4,6 +4,8 @@ __pycache__/
 data/
 *.page
 *.tmp
+_ws_*/
 .venv/
 venv/
+.pydeps/
 *.egg-info/

@@ -64,6 +64,10 @@ class FlushResult(BaseModel):
 class FaultConfig(BaseModel):
     delay_seconds: float | None = Field(default=None, ge=0)
     fail: bool | None = None
+    unlink_fail: bool | None = Field(
+        default=None,
+        description="when true, workspace cleanup unlinks fail on purpose",
+    )
 
 
 class Stats(BaseModel):
@@ -73,3 +77,34 @@ class Stats(BaseModel):
     dirty_pages: int
     cached_page_ids: list[str]
     faults: dict
+
+
+class WorkspaceView(BaseModel):
+    workspace_id: int
+    state: str
+    in_flight: int
+    page_size: int
+    max_cached_pages: int
+    cached_pages: int
+    cached_page_ids: list[str]
+
+
+class WorkspaceList(BaseModel):
+    workspaces: list[WorkspaceView]
+
+
+class WorkspaceCloseResult(BaseModel):
+    workspace_id: int
+    closed: bool
+    files_remaining: int
+
+
+class WorkspaceStats(BaseModel):
+    workspace_id: int
+    state: str
+    in_flight: int
+    page_size: int
+    max_cached_pages: int
+    cached_pages: int
+    cached_page_ids: list[str]
+    stats: dict

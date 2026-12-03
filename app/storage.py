@@ -26,6 +26,8 @@ MAGIC = b"BP01"
 HEADER = struct.Struct("<4sQI10x")
 HEADER_SIZE = HEADER.size  # 26
 _TMP_SUFFIX = ".tmp"
+# Prefix used for per-workspace staging directories, e.g. /data/_ws_3.
+_WORKSPACE_DIR_PREFIX = "_ws_"
 
 
 class PageNotFound(FileNotFoundError):
@@ -56,14 +58,26 @@ def validate_page_id(page_id: str) -> str:
 
 
 class PageStorage:
-    def __init__(self, data_dir: str, page_size: int, faults: FaultController) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        page_size: int,
+        faults: FaultController,
+        subdir: str | None = None,
+    ) -> None:
         self.data_dir = data_dir
         self.page_size = page_size
         self._faults = faults
-        os.makedirs(self.data_dir, exist_ok=True)
+        # ``subdir`` is used by temporary workspaces so that a whole workspace
+        # (every staged page plus any leftover temp files) can be removed as a
+        # unit without touching the ordinary pool's page files.
+        self.root_dir = (
+            os.path.join(data_dir, subdir) if subdir is not None else data_dir
+        )
+        os.makedirs(self.root_dir, exist_ok=True)
 
     def _path(self, page_id: str) -> str:
-        return os.path.join(self.data_dir, f"{validate_page_id(page_id)}.page")
+        return os.path.join(self.root_dir, f"{validate_page_id(page_id)}.page")
 
     def exists(self, page_id: str) -> bool:
         return os.path.exists(self._path(page_id))
@@ -108,7 +122,7 @@ class PageStorage:
             os.replace(tmp_path, final_path)
             # Best-effort directory fsync so the rename itself is durable.
             try:
-                dir_fd = os.open(self.data_dir, os.O_RDONLY)
+                dir_fd = os.open(self.root_dir, os.O_RDONLY)
                 try:
                     os.fsync(dir_fd)
                 finally:
@@ -121,6 +135,80 @@ class PageStorage:
         except OSError as exc:
             self._cleanup(tmp_path)
             raise DiskWriteError(str(exc)) from exc
+
+    # ------------------------------------------------------------- cleanup
+    def destroy(self) -> None:
+        """Delete every file of this storage and remove its directory.
+
+        Used when a temporary workspace closes. Both committed ``*.page``
+        files and leftover ``*.tmp`` files from interrupted writes are
+        unlinked, so nothing belonging to the workspace can survive a
+        successful destroy. The fault controller is consulted before each
+        deletion: an injected (or real) deletion error aborts the destroy
+        with whatever files remain, and the caller may retry the same call
+        with the same workspace id.
+        """
+        try:
+            names = os.listdir(self.root_dir)
+        except FileNotFoundError:
+            return
+        for name in names:
+            path = os.path.join(self.root_dir, name)
+            if not os.path.isfile(path):
+                continue
+            self._faults.before_unlink()
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        # Only remove the directory once it is empty; if an unlink failed
+        # above the error propagated and the staging directory stays put for
+        # the retry.
+        try:
+            os.rmdir(self.root_dir)
+        except FileNotFoundError:
+            pass
+
+    @staticmethod
+    def sweep_workspace_dirs(data_dir: str) -> list[str]:
+        """Best-effort removal of workspace directories left by an old run.
+
+        Invoked at process start against the same data volume. Ordinary pool
+        page files live directly in ``data_dir`` and are never touched. Fault
+        injection is deliberately bypassed here so the restart sweep cannot
+        be blocked by a fault flag persisted only in process memory. Returns
+        the list of removed directory names.
+        """
+        removed: list[str] = []
+        try:
+            names = os.listdir(data_dir)
+        except FileNotFoundError:
+            return removed
+        for name in names:
+            if not name.startswith(_WORKSPACE_DIR_PREFIX):
+                continue
+            path = os.path.join(data_dir, name)
+            if not os.path.isdir(path):
+                continue
+            for entry in os.listdir(path):
+                entry_path = os.path.join(path, entry)
+                try:
+                    if os.path.isfile(entry_path) or os.path.islink(entry_path):
+                        os.unlink(entry_path)
+                except FileNotFoundError:
+                    pass
+            try:
+                os.rmdir(path)
+                removed.append(name)
+            except OSError:
+                # A non-empty/unremovable directory is left for the operator;
+                # workspace ids from the old process remain invalid regardless.
+                pass
+        return removed
+
+    @staticmethod
+    def workspace_subdir(workspace_id: int) -> str:
+        return f"{_WORKSPACE_DIR_PREFIX}{int(workspace_id)}"
 
     @staticmethod
     def _cleanup(path: str) -> None:
